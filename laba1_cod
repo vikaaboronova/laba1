@@ -1,11 +1,12 @@
-
-
 #include <LedControl.h>// библиотека для матрицы работает по типу spi (data, cs, clk, num)
+
+
 //---------------для регулирования размера матрица -----------------
 const uint8_t FIELD_W = 8;  // width для расширенимя количеств матриц 8*8 16*8 24*8 32*8
 const uint8_t FIELD_H = 8; //hight 
 const uint8_t MATRIX_COUNT  = FIELD_W / 8; // определяет количества матриц 8*8 
 const uint16_t MAX_SNAKE_LEN = FIELD_W * FIELD_H; // для 8*8=64
+
 
 // ---------- Пины длч матрицы  ----------
 const uint8_t DATA_PIN = 11; // пиин на матрицу 
@@ -21,44 +22,48 @@ const uint8_t BTN_RIGHT = 7;//право
 //------------------кнопка--------------------------
 const uint8_t BTN_RESTART = 2;   // прерывание INT0
 
-const uint8_t READ_PERIOD_MS = 5;   
+const uint8_t READ_PERIOD_MS = 5;   // 5мс для антидребезга в сдвиговый регистр 8*5=40мс
 const unsigned long MOVE_INTERVAL = 300; // скорость змейки
 
 // ---------- Состояния ----------
 // STATE_SPLASH - начала игры ничего не двигается до нажатия кнопки, STATE_PLAYING - змейув двигнается, STATE_GAME_OVER- конец игры 
-enum GameState { STATE_SPLASH, STATE_PLAYING, STATE_GAME_OVER }; 
+// STATE_SECOND_CHANCE - вторая жизнь (пауза 2 с) ← ДОБАВЛЕНО
+enum GameState { STATE_SPLASH, STATE_PLAYING, STATE_SECOND_CHANCE, STATE_GAME_OVER }; 
 //для управление змейкой------------------
 enum Direction { DIR_UP, DIR_DOWN, DIR_LEFT, DIR_RIGHT };
 
-// ---------- Данные ----------
+// ---------- Глобальные переменные ----------
 struct Point { int x; int y; }; // struct - объедирняет несколько данных 
 Point snake[MAX_SNAKE_LEN]; // массив максимальный размер 
 int snakeLength = 3;
 Point food; // для ккординаты хавчика 
 int score = 0; // игровой счет
+int lives = 2; // ← ДОБАВЛЕНО: две жизни
 Direction currentDir = DIR_RIGHT; // изначально змейка пойдет вправо 
 Direction nextDir    = DIR_RIGHT; // чтоб моментально не поворачивала 
 
-GameState gameState = STATE_SPLASH;
+GameState gameState = STATE_SPLASH; // начало игры
 LedControl matrix = LedControl(DATA_PIN, CLK_PIN, CS_PIN, MATRIX_COUNT);  // вызов функции из библиотеки для матрицы 
 
 unsigned long lastMoveTime = 0;// для millis чтоб задать интервал шага
+unsigned long pauseUntil = 0;  // ← ДОБАВЛЕНО: до какого времени пауза (для второй жизни)
 volatile bool restartFlag = false; // volatile не оптимизируем читает из памяти каждый раз 
 
 // ---------- Отрисовка ----------
-void setPixel(uint8_t x, uint8_t y, bool on) {
+void setPixel(uint8_t x, uint8_t y, bool on) { // функция для рисования одного пикселя
     if (x >= FIELD_W || y >= FIELD_H) return; // чтоб не вышло за размеры 
     matrix.setLed(x / 8, y, x % 8, on); // (номер матрицы, строка, чтолбец, вкл/выкл)
 }
 
-void clearAll() {
+void clearAll() { // функция для отчистки 
     for (uint8_t d = 0; d < MATRIX_COUNT; d++) matrix.clearDisplay(d);
 }
 //------------рисует кадр ------------------------
 void render() {
     clearAll();
-    setPixel(food.x, food.y, true);
-    for (int i = 0; i < snakeLength; i++) setPixel(snake[i].x, snake[i].y, true);
+    setPixel(food.x, food.y, true); // рисуем еду
+    for (int i = 0; i < snakeLength; i++) 
+        setPixel(snake[i].x, snake[i].y, true);// змейку
 }
 
 // ---------- Логика ----------
@@ -71,14 +76,15 @@ void generateFood() {
         for (int i = 0; i < snakeLength; i++) {
             if (snake[i].x == food.x && snake[i].y == food.y) { free_cell = false; break; }
         }
-        if (free_cell) return;
+        if (free_cell) return; // выход цикла если все ок
     }
-    gameState = STATE_GAME_OVER; 
+    gameState = STATE_GAME_OVER;  //если нет, значит поле заполнено 
 }
 
 void resetGame() { // игра занова 
     snakeLength = 3;
     score = 0; // счет
+    lives = 2; // ← ДОБАВЛЕНО: сброс жизней
     currentDir = DIR_RIGHT;
     nextDir    = DIR_RIGHT;
     uint8_t cx = FIELD_W / 2; // считаем от центра поля
@@ -89,29 +95,58 @@ void resetGame() { // игра занова
     generateFood();
     gameState = STATE_PLAYING;
     lastMoveTime = millis();
+    pauseUntil = 0;                   // ← ДОБАВЛЕНО: сброс паузы
     Serial.println(F("Game Started!"));
 }
 
 void checkCollision() {
+    bool crashed = false;                 // флаг врезались 0
+    const char* crashType = "";           // пустая строка с указателем
+
     if (snake[0].x < 0 || snake[0].x >= FIELD_W || // врезался в стенку 
         snake[0].y < 0 || snake[0].y >= FIELD_H) {
+        crashed = true;                   // 1
+        crashType = "Wall";               // строка стена
+    }
+
+    for (int i = 1; i < snakeLength && !crashed; i++) {   // crashed=0
+        if (snake[0].x == snake[i].x && snake[0].y == snake[i].y) { // врезалась в себя
+            crashed = true;               // 1
+            crashType = "Tail";           // строка хвост
+        }
+    }
+
+    if (!crashed) return;                 // нет-выход
+
+    lives--;                              //  да- потеря жизни
+
+    if (lives <= 0) { // жизней нет — конец
         gameState = STATE_GAME_OVER;
         tone(BUZZER, 200, 500); // пищалка (пин, частота, длиттельность)
-        Serial.println(F("Game Over: Wall"));
-        return;
-    }
-    for (int i = 1; i < snakeLength; i++) {
-        if (snake[0].x == snake[i].x && snake[0].y == snake[i].y) { // врезалась в себя
-            gameState = STATE_GAME_OVER;
-            tone(BUZZER, 200, 500);
-            Serial.println(F("Game Over: Tail"));
-            return;
-        }
+        Serial.print(F("Game Over: ")); Serial.println(crashType);
+    } else {
+        // есть вторая жизнь 
+        gameState = STATE_SECOND_CHANCE;
+        tone(BUZZER, 400, 200);
+        Serial.print(F("Second chance! Lives left: ")); Serial.println(lives);
+
+        //  в центр + сброс длины
+        snakeLength = 3;                  //  сброс длины
+        uint8_t cx = FIELD_W / 2;
+        uint8_t cy = FIELD_H / 2;
+        snake[0] = { (int8_t)cx,     (int8_t)cy };
+        snake[1] = { (int8_t)(cx-1), (int8_t)cy };
+        snake[2] = { (int8_t)(cx-2), (int8_t)cy };
+        currentDir = DIR_RIGHT;
+        nextDir    = DIR_RIGHT;
+
+        lastMoveTime = millis();          // 
+        pauseUntil = millis() + 2000;     //  пауза 2 секунды
     }
 }
 
 void updateGame() {
-    if (gameState != STATE_PLAYING) return;
+    if (gameState != STATE_PLAYING) return; // проверка нахождения в активной фазе игры
 
     if (nextDir == DIR_UP    && currentDir != DIR_DOWN)  currentDir = nextDir; // нельзя вхать в противоположную сторону 
     if (nextDir == DIR_DOWN  && currentDir != DIR_UP)    currentDir = nextDir;
@@ -151,16 +186,18 @@ void readInput() {
     static unsigned long tsUp = 0, tsDown = 0, tsLeft = 0, tsRight = 0, tsRestart = 0;
 
     unsigned long now = millis();
-// сдвиговые решистры для кнопок проверка антидребезг 
+// сдвиговые решистры для кнопок проверка антидребезг каждые 5 мс сдвиг
     if (now - tsUp      >= READ_PERIOD_MS) { tsUp      = now; histUp      <<= 1; histUp      |= digitalRead(BTN_UP); }
     if (now - tsDown    >= READ_PERIOD_MS) { tsDown    = now; histDown    <<= 1; histDown    |= digitalRead(BTN_DOWN); }
     if (now - tsLeft    >= READ_PERIOD_MS) { tsLeft    = now; histLeft    <<= 1; histLeft    |= digitalRead(BTN_LEFT); }
     if (now - tsRight   >= READ_PERIOD_MS) { tsRight   = now; histRight   <<= 1; histRight   |= digitalRead(BTN_RIGHT); }
     if (now - tsRestart >= READ_PERIOD_MS) { tsRestart = now; histRestart <<= 1; histRestart |= digitalRead(BTN_RESTART); }
 
-    if (restartFlag) {
+    // ← ИСПРАВЛЕНО: рестарт только когда и флаг, и фильтр (не теряется)
+    if (histRestart == 0x00 && restartFlag) {
         restartFlag = false;
-        if (histRestart == 0x00) { resetGame(); return; }
+        resetGame();
+        return;
     }
 
     if (gameState != STATE_PLAYING) return;
@@ -188,20 +225,27 @@ void setup() {
     pinMode(BTN_RIGHT,   INPUT_PULLUP);
     pinMode(BTN_RESTART, INPUT_PULLUP);
 
-    attachInterrupt(digitalPinToInterrupt(BTN_RESTART), onRestartPress, FALLING); // для сьроса
+    attachInterrupt(digitalPinToInterrupt(BTN_RESTART), onRestartPress, FALLING); // для сьроса FALLING	тип события	HIGH→LOW (нажатие)
 
-    randomSeed(analogRead(A2));
+    randomSeed(analogRead(A2)); // для генерации рандома
     gameState = STATE_SPLASH;
     Serial.println(F("Snake ready. Press D2 to start."));
 }
 
 void loop() {
-    readInput();
-    if (gameState == STATE_PLAYING) {
-        if (millis() - lastMoveTime >= MOVE_INTERVAL) {
-            lastMoveTime = millis();
-            updateGame();
+    readInput(); // читает кнопки
+
+    if (gameState == STATE_PLAYING || gameState == STATE_SECOND_CHANCE) {
+        if (millis() >= pauseUntil) {           // ждём паузу
+            if (millis() - lastMoveTime >= MOVE_INTERVAL) { // скорость змейки
+                lastMoveTime = millis();
+                if (gameState == STATE_SECOND_CHANCE) {
+                    gameState = STATE_PLAYING;   // пауза прошла — играем
+                } else {
+                    updateGame();
+                }
+            }
         }
     }
-    render();
+    render(); //рисует кадр
 }
